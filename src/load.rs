@@ -50,7 +50,8 @@ impl error::Error for LoadError {
 /// Loads the closest `.env` file (searching upwards from the current directory), then overlays
 /// the process environment on top of it.
 ///
-/// This function **does not** consider a missing `.env` file to be erroneous.
+/// This function **does not** consider a missing `.env` file to be erroneous. Use
+/// [`Env::source`](crate::Env::source) to find out which file, if any, was read.
 ///
 /// ```no_run
 /// let vars = qenv::load::load()?;
@@ -58,6 +59,11 @@ impl error::Error for LoadError {
 /// # Ok::<(), qenv::load::LoadError>(())
 /// ```
 pub fn load() -> Result<HashMap<String, String>, LoadError> {
+    Ok(load_with_source()?.0)
+}
+
+/// [`load`], also returning the path of the file that was read (if one was found)
+pub(crate) fn load_with_source() -> Result<(HashMap<String, String>, Option<PathBuf>), LoadError> {
     let cwd = env::current_dir().map_err(LoadError::CurrentDir)?;
     load_upwards(&cwd)
 }
@@ -74,8 +80,8 @@ pub fn load_from(path: impl AsRef<Path>) -> Result<HashMap<String, String>, Load
 ///
 /// Returns the path of the file that was applied, or `None` if there wasn't one.
 ///
-/// Note that this is only needed for code that reads the process environment itself (e.g. 
-/// `RUST_LOG` through `tracing_subscriber::EnvFilter`); the thread-safe [`load`] should be 
+/// Note that this is only needed for code that reads the process environment itself (e.g.
+/// `RUST_LOG` through `tracing_subscriber::EnvFilter`); the thread-safe [`load`] should be
 /// preferred otherwise.
 ///
 /// # Safety
@@ -108,14 +114,17 @@ pub(crate) fn find_named(start: &Path, name: &str) -> Option<PathBuf> {
         .find(|path| path.is_file())
 }
 
-/// Same as [`load`], but searches from the directory given by `start` instead of the current
-/// directory.
-pub(crate) fn load_upwards(start: &Path) -> Result<HashMap<String, String>, LoadError> {
-    let file = match find(start) {
-        Some(path) => read(&path)?,
+/// Same as [`load_with_source`], but searches from the directory given by `start` instead of the
+/// current directory.
+pub(crate) fn load_upwards(
+    start: &Path,
+) -> Result<(HashMap<String, String>, Option<PathBuf>), LoadError> {
+    let source = find(start);
+    let file = match &source {
+        Some(path) => read(path)?,
         None => Vec::new(),
     };
-    Ok(merge(file, env::vars_os()))
+    Ok((merge(file, env::vars_os()), source))
 }
 
 /// Reads and parses the file at `path`, returning its entries in file order.
@@ -358,9 +367,10 @@ mod tests {
                 ("QENV_TEST_UPWARDS_BOTH", Some("process")),
             ],
             || {
-                let vars = load_upwards(&start).unwrap();
+                let (vars, source) = load_upwards(&start).unwrap();
                 assert_eq!(vars["QENV_TEST_UPWARDS_FILE"], "file");
                 assert_eq!(vars["QENV_TEST_UPWARDS_BOTH"], "process");
+                assert_eq!(source, Some(dir.path(".env")));
             },
         );
     }

@@ -127,8 +127,14 @@ impl<'a> Parser<'a> {
     fn key(&mut self) -> Result<String, ParseError> {
         let mut key = self.ident();
         if key == "export" && matches!(self.peek(), Some(b' ' | b'\t')) {
+            let after_export = self.pos;
             self.skip_blank();
-            key = self.ident();
+            if self.peek() == Some(b'=') {
+                // `export = x` assigns to a key named `export`
+                self.pos = after_export;
+            } else {
+                key = self.ident();
+            }
         }
         match key.as_bytes().first() {
             Some(b) if !b.is_ascii_digit() => Ok(key.to_owned()),
@@ -244,6 +250,20 @@ mod tests {
                 ("D.E_f", "é")
             ])
         );
+    }
+
+    #[test]
+    fn a_key_named_export() {
+        assert_eq!(
+            ok("export = a\nexport\t=b\nexport export = c\nexport  E=d\n"),
+            pairs(&[
+                ("export", "a"),
+                ("export", "b"),
+                ("export", "c"),
+                ("E", "d")
+            ])
+        );
+        assert_eq!(err("export \n"), (1, ErrorKind::InvalidKey));
     }
 
     #[test]

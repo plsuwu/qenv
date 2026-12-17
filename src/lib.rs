@@ -1,27 +1,33 @@
 //! Declare environment variables a crate reads, loading them from nearby `.env` files and/or the
 //! process environment.
 //!
-//! All variables can be checked at startup using [`Env::missing`].
+//! Variables are required unless declared optional (with a `?` after the key), and the required
+//! ones can all be checked at startup using [`Env::missing`].
 //!
-//! # General Usage
+//! # General usage
 //!
 //! ```
 //! qenv::env_vars! {
-//!     DatabaseUrl => database_url,
-//!     Port => port,
+//!     DatabaseUrl => database_url,    // required by default
+//!     Port => port?,                  // variable marked as optional
 //! }
 //!
 //! assert_eq!(Var::DatabaseUrl.key(), "DATABASE_URL");
 //! assert!(qenv::declared().contains(&"DATABASE_URL"));
+//! assert!(Var::Port.is_optional());
 //!
-//! // normally this comes from `qenv::env()`, which reads `.env` and process environment once
+//! // normally this comes from `qenv::env()`, which reads `.env` and process environment once,
+//! // but for the sake of demonstration:
 //! let env: qenv::Env = [("PORT".to_string(), "8080".to_string())].into_iter().collect();
 //! assert_eq!(env.get(Var::Port), Some("8080"));
 //! assert_eq!(env.get(Var::DatabaseUrl), None);
+//!
+//! // the required variables (from every `env_vars!` in the binary) that aren't set
+//! assert!(env.missing().any(|key| key == "DATABASE_URL"));
 //! ```
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::{LazyLock, OnceLock};
 use std::{error, fmt};
@@ -78,6 +84,22 @@ impl From<LoadError> for EnvError {
 #[doc(hidden)]
 pub mod __private {
     pub use linkme;
+
+    /// One declared variable
+    #[derive(Debug, Clone, Copy)]
+    pub struct Declaration {
+        pub key: &'static str,
+        pub optional: bool,
+    }
+
+    /// The variables of every `env_vars!` invocation linked into this binary (one slice per
+    /// invocation)
+    ///
+    /// Use [`declared`](crate::declared) and [`required`](crate::required) for the merged lists.
+    // linkme emits a `target_os = "hyperlight"` cfg that some toolchains don't recognise
+    #[allow(unexpected_cfgs)]
+    #[linkme::distributed_slice]
+    pub static DECLARED: [&'static [Declaration]];
     pub const fn key_len(name: &str) -> usize {
         match name.as_bytes() {
             [b'r', b'#', rest @ ..] if !rest.is_empty() => rest.len(),
@@ -121,28 +143,43 @@ pub trait EnvVar: Copy + 'static {
     fn key(self) -> &'static str;
 }
 
-/// Keys of every `env_vars!` invocation linked into this binary (one slice per invocation).
-///
-/// Use [`declared`] for the merged list.
-// linkme emits a `target_os = "hyperlight"` cfg that some toolchains don't recognise
-#[allow(unexpected_cfgs)]
-#[linkme::distributed_slice]
-pub static DECLARED: [&'static [&'static str]];
+/// The keys of every declared variable, and of the required ones (each sorted and deduplicated)
+struct Registry {
+    declared: Box<[&'static str]>,
+    required: Box<[&'static str]>,
+}
 
-static DECLARED_KEYS: LazyLock<Box<[&'static str]>> = LazyLock::new(|| {
-    let mut keys: Vec<&'static str> = DECLARED
-        .iter()
-        .flat_map(|keys| keys.iter().copied())
-        .collect();
+static REGISTRY: LazyLock<Registry> = LazyLock::new(|| {
+    let declarations = __private::DECLARED.iter().flat_map(|vars| vars.iter());
+    let sorted = |keys: Vec<&'static str>| {
+        let mut keys = keys;
+        keys.sort_unstable();
+        keys.dedup();
+        keys.into_boxed_slice()
+    };
 
-    keys.sort_unstable();
-    keys.dedup();
-    keys.into_boxed_slice()
+    Registry {
+        declared: sorted(declarations.clone().map(|var| var.key).collect()),
+        required: sorted(
+            declarations
+                .filter(|var| !var.optional)
+                .map(|var| var.key)
+                .collect(),
+        ),
+    }
 });
 
-/// Every key as declared by `env_vars!` (sorted and deduplicated)
+/// Every key declared by `env_vars!`, in any crate linked into this binary (sorted and
+/// deduplicated)
 pub fn declared() -> &'static [&'static str] {
-    &DECLARED_KEYS
+    &REGISTRY.declared
+}
+
+/// Every key declared without a `?` (sorted and deduplicated)
+///
+/// A key that one invocation declares optional and another declares required is required.
+pub fn required() -> &'static [&'static str] {
+    &REGISTRY.required
 }
 
 /// Declares environment variables as the variants of an enum. Refer to the README for for
@@ -172,12 +209,14 @@ pub fn declared() -> &'static [&'static str] {
 ///     // the variant's name doesn't need to match the key
 ///     Timeout => request_timeout_ms,
 ///     Kind => r#type,
-///     Proxy => "https_proxy"
+///     // `?` marks a variable as optional, so `Env::missing` doesn't report it
+///     Proxy => "https_proxy"?,
 /// }
 ///
 /// // callable through the `Var` enum:
 /// assert_eq!(Var::Timeout.key(), "REQUEST_TIMEOUT_MS");
 /// assert_eq!(Var::KEYS, ["API_TOKEN", "REQUEST_TIMEOUT_MS", "TYPE", "https_proxy"]);
+/// assert!(Var::Proxy.is_optional() && !Var::ApiToken.is_optional());
 /// ```
 ///
 /// ## Detailed invocation
@@ -227,10 +266,13 @@ macro_rules! env_vars {
         }
     }};
 
+    // A `?` after the key marks the variable optional. `$never` is only there so the transcriber
+    // has a metavariable to repeat the `?` group with - a lifetime cannot follow a key, so this never
+    // actually matches anything.
     (
         $(#[$meta:meta])*
         $vis:vis enum $name:ident {
-            $( $(#[$vmeta:meta])* $variant:ident => $key:tt ),* $(,)?
+            $( $(#[$vmeta:meta])* $variant:ident => $key:tt $(? $($never:lifetime)?)? ),* $(,)?
         }
     ) => {
         $(#[$meta])*
@@ -256,6 +298,14 @@ macro_rules! env_vars {
                     $($name::$variant => $crate::env_vars!(@key $key),)*
                 }
             }
+
+            /// Whether the variable was declared optional (with a `?` after its key), so that
+            /// [`Env::missing`]($crate::Env::missing) doesn't report it
+            $vis const fn is_optional(self) -> bool {
+                match self {
+                    $($name::$variant => false $(|| true $($never)?)?,)*
+                }
+            }
         }
 
         impl ::core::fmt::Display for $name {
@@ -270,21 +320,29 @@ macro_rules! env_vars {
             }
         }
 
-        // registers this invocation's keys in `DECLARED` at link time (the `allow` is for linkme's
-        // `target_os = "hyperlight"` cfg, which some toolchains don't recognise)
-        #[allow(unexpected_cfgs)]
+        // registers this invocation's variables in `DECLARED` at link time.
+        //
+        // * `unexpected_cfgs` is for linkme's `target_os = "hyperlight"` cfg, which some
+        //   toolchains don't recognise.
+        // * `deprecated` is for variants marked `#[deprecated]`.
+        #[allow(unexpected_cfgs, deprecated)]
         const _: () = {
-            #[$crate::__private::linkme::distributed_slice($crate::DECLARED)]
+            #[$crate::__private::linkme::distributed_slice($crate::__private::DECLARED)]
             #[linkme(crate = $crate::__private::linkme)]
-            static KEYS: &'static [&'static str] = $name::KEYS;
+            static DECLARED: &'static [$crate::__private::Declaration] = &[$(
+                $crate::__private::Declaration {
+                    key: $name::$variant.key(),
+                    optional: $name::$variant.is_optional(),
+                },
+            )*];
         };
     };
 
     // without an `enum` header; "bare" `pub enum Var`
-    ($( $(#[$vmeta:meta])* $variant:ident => $key:tt ),* $(,)?) => {
+    ($( $(#[$vmeta:meta])* $variant:ident => $key:tt $(? $($never:lifetime)?)? ),* $(,)?) => {
         $crate::env_vars! {
             pub enum Var {
-                $( $(#[$vmeta])* $variant => $key, )*
+                $( $(#[$vmeta])* $variant => $key $(? $($never)?)?, )*
             }
         }
     };
@@ -292,9 +350,24 @@ macro_rules! env_vars {
 
 /// Snapshot of current process environment. Includes anything loaded from a dotenv-adjecent
 /// file.
-#[derive(Debug, Clone, Default)]
+///
+/// Its `Debug` output only lists the keys and the file they were loaded from. Values, which may
+/// be secrets, are omitted.
+#[derive(Clone, Default)]
 pub struct Env {
     vars: HashMap<String, String>,
+    source: Option<PathBuf>,
+}
+
+impl fmt::Debug for Env {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut keys: Vec<&str> = self.vars.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        f.debug_struct("Env")
+            .field("source", &self.source)
+            .field("keys", &keys)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Env {
@@ -303,13 +376,38 @@ impl Env {
     ///
     /// Use [`env`] for the snapshot shared by the whole process.
     pub fn new() -> Result<Self, LoadError> {
-        Ok(load::load()?.into_iter().collect())
+        let (vars, source) = load::load_with_source()?;
+        Ok(Env { vars, source })
     }
 
     /// Takes a snapshot of the file at `path` (which must exist) and overlays variables from the
     /// process environment (see [`load::load_from`])
     pub fn from_path(path: impl AsRef<Path>) -> Result<Self, LoadError> {
-        Ok(load::load_from(path)?.into_iter().collect())
+        let path = path.as_ref();
+        Ok(Env {
+            vars: load::load_from(path)?,
+            source: Some(path.to_owned()),
+        })
+    }
+
+    /// The `.env` file this snapshot was read from
+    ///
+    /// `None` if [`Env::new`] found no file (only the process environment was read), or if the
+    /// snapshot was built with [`collect`](Iterator::collect). 
+    ///
+    /// Generally, it is worth logging this information at startup - a service whose working 
+    /// directory isn't the one holding its `.env` (e.g. systemd's default is `/`) otherwise only
+    /// finds out about a missing `.env` through missing variables.
+    ///
+    /// ```no_run
+    /// match qenv::env()?.source() {
+    ///     Some(path) => println!("loaded {}", path.display()),
+    ///     None => println!("no .env file found; using the process environment"),
+    /// }
+    /// # Ok::<(), qenv::load::LoadError>(())
+    /// ```
+    pub fn source(&self) -> Option<&Path> {
+        self.source.as_deref()
     }
 
     pub fn get(&self, var: impl EnvVar) -> Option<&str> {
@@ -347,12 +445,18 @@ impl Env {
         })
     }
 
-    /// Returns an iterator over keys that were declared but weren't found.
+    /// Returns an iterator over the [required] keys that aren't set, or are set to an empty value
+    /// (`KEY=`), in sorted order
+    ///
+    /// This covers the variables declared by every crate linked into the binary; ones declared
+    /// with a `?` after the key are optional - that is, their absence is possibly expected.
+    ///
+    /// [required]: required
     pub fn missing(&self) -> impl Iterator<Item = &'static str> + '_ {
-        declared()
+        required()
             .iter()
             .copied()
-            .filter(|key| !self.vars.contains_key(*key))
+            .filter(|key| self.vars.get(*key).is_none_or(String::is_empty))
     }
 }
 
@@ -360,6 +464,7 @@ impl FromIterator<(String, String)> for Env {
     fn from_iter<I: IntoIterator<Item = (String, String)>>(iter: I) -> Self {
         Env {
             vars: iter.into_iter().collect(),
+            source: None,
         }
     }
 }
@@ -382,7 +487,8 @@ pub fn env() -> Result<&'static Env, LoadError> {
 
 /// Reads `var` from the process-wide snapshot (see [`env`])
 ///
-/// An empty assignment (`KEY=`) reads as `Ok("")`.
+/// An empty assignment (`KEY=`) reads as `Ok("")`, though [`Env::missing`] reports it if the
+/// variable is required.
 pub fn get_var(var: impl EnvVar) -> Result<&'static str, EnvError> {
     env()?.get(var).ok_or(EnvError::Missing(var.key()))
 }
@@ -420,11 +526,12 @@ mod tests {
     /// A second invocation, standing in for an invocation in another crate
     mod other {
         crate::env_vars! {
-            // repeats a key from the invocation above
-            Home => home,
+            // repeats a key from the invocation above, but as optional (so it stays required)
+            Home => home?,
             TestOnly => qenv_test_lib_unset,
             // set by cargo when it runs tests
             ManifestDir => cargo_manifest_dir,
+            Optional => qenv_test_lib_optional?
         }
     }
 
@@ -440,7 +547,7 @@ mod tests {
                 Raw => r#type,
                 Explicit => "qenv-test.lib_explicit",
                 #[deprecated]
-                Old => qenv_test_lib_old,
+                Old => qenv_test_lib_old?,
             }
         }
 
@@ -458,12 +565,14 @@ mod tests {
         }
     }
 
-    /// The shorthand form takes explicit keys and attributes too
+    /// The shorthand form takes explicit keys, attributes and optional markers too
     mod shorthand {
         crate::env_vars! {
             /// An explicit key
             Explicit => "qenv_test_lib_shorthand",
-            Raw => r#match,
+            Raw => r#match?,
+            /// An optional explicit key, last and without a trailing comma
+            Maybe => "qenv_test_lib_maybe"?
         }
     }
 
@@ -483,7 +592,40 @@ mod tests {
         assert_eq!(First::Raw.key(), "TYPE");
         assert_eq!(EnvVar::key(First::Explicit), "qenv-test.lib_explicit");
         assert_eq!(named::second_keys(), ["QENV_TEST_LIB_SECOND"]);
-        assert_eq!(shorthand::Var::KEYS, ["qenv_test_lib_shorthand", "MATCH"]);
+        assert_eq!(
+            shorthand::Var::KEYS,
+            ["qenv_test_lib_shorthand", "MATCH", "qenv_test_lib_maybe"]
+        );
+    }
+
+    #[test]
+    #[allow(deprecated)]
+    fn a_question_mark_marks_a_variable_optional() {
+        assert!(!named::First::Plain.is_optional());
+        assert!(named::First::Old.is_optional());
+        assert!(!shorthand::Var::Explicit.is_optional());
+        assert!(shorthand::Var::Raw.is_optional());
+        assert!(shorthand::Var::Maybe.is_optional());
+        assert!(other::Var::Optional.is_optional());
+        assert_eq!(other::Var::Optional.key(), "QENV_TEST_LIB_OPTIONAL");
+    }
+
+    #[test]
+    fn required_leaves_out_optional_keys() {
+        let required = required();
+        for key in [
+            "QENV_TEST_LIB_OPTIONAL",
+            "QENV_TEST_LIB_OLD",
+            "MATCH",
+            "qenv_test_lib_maybe",
+        ] {
+            assert!(declared().contains(&key), "{key} wasn't registered");
+            assert!(!required.contains(&key), "{key} is optional");
+        }
+        // required in one invocation, optional in another
+        assert!(required.contains(&"HOME"));
+        assert!(required.contains(&"qenv_test_lib_shorthand"));
+        assert!(required.windows(2).all(|pair| pair[0] < pair[1]));
     }
 
     #[test]
@@ -542,7 +684,12 @@ mod tests {
         assert_eq!(Var::ALL, [Var::Home, Var::LoadedFromFile]);
         assert_eq!(
             other::Var::KEYS,
-            ["HOME", "QENV_TEST_LIB_UNSET", "CARGO_MANIFEST_DIR"]
+            [
+                "HOME",
+                "QENV_TEST_LIB_UNSET",
+                "CARGO_MANIFEST_DIR",
+                "QENV_TEST_LIB_OPTIONAL"
+            ]
         );
     }
 
@@ -566,17 +713,35 @@ mod tests {
     }
 
     #[test]
-    fn missing_lists_declared_keys_that_are_unset() {
+    fn missing_lists_required_keys_that_are_unset_or_empty() {
         let unset = ["HOME", "QENV_TEST_LIB_UNSET"];
-        let env: Env = declared()
+        let empty = "QENV_TEST_LIB_FROM_FILE";
+        let env: Env = required()
             .iter()
             .filter(|key| !unset.contains(key))
-            .map(|key| (key.to_string(), String::new()))
+            .map(|key| {
+                let value = if *key == empty { "" } else { "x" };
+                (key.to_string(), value.to_string())
+            })
             .chain([("UNDECLARED".to_string(), "x".to_string())])
             .collect();
 
-        assert_eq!(env.missing().collect::<Vec<_>>(), unset);
-        assert_eq!(Env::default().missing().collect::<Vec<_>>(), declared());
+        assert_eq!(
+            env.missing().collect::<Vec<_>>(),
+            ["HOME", "QENV_TEST_LIB_FROM_FILE", "QENV_TEST_LIB_UNSET"]
+        );
+        // optional keys aren't reported, even when nothing is set
+        assert_eq!(Env::default().missing().collect::<Vec<_>>(), required());
+    }
+
+    #[test]
+    fn debug_shows_keys_but_not_values() {
+        let env = env_of(&[("TOKEN", "secret-value"), ("A", "1")]);
+        assert_eq!(
+            format!("{env:?}"),
+            r#"Env { source: None, keys: ["A", "TOKEN"], .. }"#
+        );
+        assert!(!format!("{env:#?}").contains("secret-value"));
     }
 
     #[test]
@@ -586,7 +751,11 @@ mod tests {
         let env = Env::from_path(&path);
         _ = fs::remove_file(&path);
 
-        assert_eq!(env.unwrap().get(Var::LoadedFromFile), Some("file"));
+        let env = env.unwrap();
+        assert_eq!(env.get(Var::LoadedFromFile), Some("file"));
+        assert_eq!(env.source(), Some(path.as_path()));
+        assert!(format!("{env:?}").starts_with(&format!("Env {{ source: Some({path:?}), ")));
+        assert_eq!(env_of(&[]).source(), None);
         assert!(matches!(
             Env::from_path(path.with_extension("missing")),
             Err(LoadError::Read { .. })
